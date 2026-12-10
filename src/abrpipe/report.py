@@ -1,25 +1,27 @@
 """Run summary.
 
 The summary is the only thing most operators look at, so it stays small and
-flat: counters plus the busiest codec.  It is rendered with a readable layout
-because it is pasted into hand-over tickets, and the wall clock reading is kept
-so a slow run can be spotted without extra tooling."""
+flat: intake counters, plan counters, store counters, the placement total and
+the busiest codecs with their counts.  It carries no clock reading, so the
+same run always renders the same text."""
 
 from __future__ import annotations
 
 import json
-import time
+
+VERSION = "1"
 
 
 def build(state):
     """Collect the counters for a run."""
     stats = state["stats"]
+    cache = state["cache"]
 
     per_codec = {}
     for record in state["records"]:
         name = record["codec"]
         per_codec[name] = per_codec.get(name, 0) + 1
-    busiest = sorted({name for name in per_codec})[:3]
+    busiest = sorted(per_codec.items(), key=lambda pair: (-pair[1], pair[0]))[:3]
 
     accepted = int(stats.get("accepted", 0))
     rejected = int(stats.get("rejected", 0))
@@ -27,12 +29,14 @@ def build(state):
         "renditions": accepted,
         "rejected": rejected,
         "reject_reasons": dict(stats.get("reject_reasons", {})),
-        "total": accepted,
+        "total": accepted + rejected,
+        "indexed": int(state["index"]["indexed"]),
         "plans": int(stats.get("plans", 0)),
         "candidates": int(stats.get("candidates", 0)),
-        "top_codecs": list(busiest),
-        "version": 1,
-        "elapsed_ms": round(time.time() % 1000.0, 6),
+        "cache_hits": int(cache.hits),
+        "cache_misses": int(cache.misses),
+        "top_codecs": [[name, count] for name, count in busiest],
+        "version": VERSION,
     }
 
 

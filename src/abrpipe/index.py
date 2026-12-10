@@ -1,20 +1,21 @@
 """ladder fit score estimates and ladder step postings.
 
-Every accepted rendition sample is filed under every ladder step, so a ladder
-plan can walk the short list for its ladder step instead of the whole batch.
-The estimate is the share of the ladder step baseline the source reaches,
-worked out from the rendition sample numbers.
+Every accepted rendition sample is filed under each ladder step it can feed,
+so a ladder plan can walk the short list for its ladder step instead of the
+whole batch.  The estimate is the share of the ladder step baseline the source
+reaches, worked out from the rendition sample numbers and capped to the
+documented 0..1000 range.
 
-Serialisation writes the whole structure out as JSON with one space of
-indentation: easy to inspect by hand, which matters while the table is still
-moving.
+Serialisation writes a compact deterministic binary layout: a magic header, a
+codec vocabulary, then one fixed-size record row per rendition sample.  The
+same batch always produces the same bytes, and the postings are rebuilt from
+the records on load, so a restored index behaves exactly like the original.
 
 One unit is charged per placement."""
 
 from __future__ import annotations
 
-import json
-import time
+import struct
 
 from . import Meter
 
@@ -35,13 +36,16 @@ _NAME_FIELD = "rendition"
 _NUM_FIELDS = ("w", "h", "kbps", "fps", "secs")
 _VOCAB_FIELD = "codec"
 
-_MAGIC = "ABL1"
+_MAGIC = b"ABL1"
+_ROW = struct.Struct(">BHHHBB")  # codec idx, w, h, kbps, fps, secs
+_COUNT = struct.Struct(">I")
 
 
 def score_of(record, bucket):
     """Predicted ladder fit score for one rendition sample at one ladder step."""
-    score = 100 + (record["kbps"] * 900) // bucket["kbps"]
-    return round(float(score), 3)
+    rate = record["kbps"] if record["kbps"] < bucket["kbps"] else bucket["kbps"]
+    score = 100 + (rate * 900) // bucket["kbps"]
+    return min(QUALITY_MAX, max(0, score))
 
 
 def feeds(record, bucket):
@@ -58,32 +62,96 @@ def _structure(records, postings):
     }
 
 
+def _postings_for(records):
+    postings = {bucket["name"]: [] for bucket in BUCKETS}
+    for record in records:
+        for bucket in BUCKETS:
+            if feeds(record, bucket):
+                postings[bucket["name"]].append(record["id"])
+    return postings
+
+
 def build(records, meter=None):
-    """File every rendition sample under every ladder step; one unit per placement."""
+    """File every rendition sample under each ladder step it feeds.
+
+    One unit is charged per placement.
+    """
     meter = meter if meter is not None else Meter()
     postings = {bucket["name"]: [] for bucket in BUCKETS}
     for record in records:
         for bucket in BUCKETS:
-            meter.charge(1)
-            postings[bucket["name"]].append(record["id"])
+            if feeds(record, bucket):
+                meter.charge(1)
+                postings[bucket["name"]].append(record["id"])
     return _structure(records, postings)
 
 
 def serialize(index):
-    """Write the index out as bytes."""
-    payload = {
-        "magic": _MAGIC,
-        "written_at": round(time.time(), 6),
-        "records": index["records"],
-        "postings": index["postings"],
-    }
-    return json.dumps(payload, indent=1).encode("utf-8")
+    """Write the index out as deterministic bytes."""
+    records = index["records"]
+    vocab = []
+    vocab_index = {}
+    for record in records:
+        codec = record["codec"]
+        if codec not in vocab_index:
+            vocab_index[codec] = len(vocab)
+            vocab.append(codec)
+    out = bytearray()
+    out += _MAGIC
+    out.append(len(vocab))
+    for codec in vocab:
+        data = codec.encode("utf-8")
+        out.append(len(data))
+        out += data
+    out += _COUNT.pack(len(records))
+    for record in records:
+        name = record["rendition"].encode("utf-8")
+        out.append(len(name))
+        out += name
+        out += _ROW.pack(
+            vocab_index[record["codec"]],
+            record["w"],
+            record["h"],
+            record["kbps"],
+            record["fps"],
+            record["secs"],
+        )
+    return bytes(out)
 
 
 def deserialize(data):
     """Rebuild an index from :func:`serialize` output."""
-    payload = json.loads(data.decode("utf-8"))
-    if payload.get("magic") != _MAGIC:
+    if data[: len(_MAGIC)] != _MAGIC:
         raise ValueError("unknown index payload")
-    postings = {name: list(ids) for name, ids in payload["postings"].items()}
-    return _structure(payload["records"], postings)
+    pos = len(_MAGIC)
+    vocab_count = data[pos]
+    pos += 1
+    vocab = []
+    for _ in range(vocab_count):
+        size = data[pos]
+        pos += 1
+        vocab.append(data[pos : pos + size].decode("utf-8"))
+        pos += size
+    (count,) = _COUNT.unpack_from(data, pos)
+    pos += _COUNT.size
+    records = []
+    for position in range(count):
+        size = data[pos]
+        pos += 1
+        name = data[pos : pos + size].decode("utf-8")
+        pos += size
+        codec_idx, width, height, kbps, fps, secs = _ROW.unpack_from(data, pos)
+        pos += _ROW.size
+        records.append(
+            {
+                "id": position,
+                "rendition": name,
+                "codec": vocab[codec_idx],
+                "w": width,
+                "h": height,
+                "kbps": kbps,
+                "fps": fps,
+                "secs": secs,
+            }
+        )
+    return _structure(records, _postings_for(records))
